@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import Navbar from './Navbar';
 import Footer from './Footer';
 import ImageCarousel from './ImageCarousel';
-import { config } from '../config';
 import { Helmet } from 'react-helmet-async';
 
 function Showcase() {
@@ -320,9 +319,7 @@ function Showcase() {
                 Browse through our showcase to see examples of our craftsmanship, attention to detail, and the quality materials we use in every installation.
               </p>
             </div>
-            <ImageCarousel 
-              csvUrl={config.googleSheetCsvUrl}
-            />
+            <ImageCarousel />
           </div>
         </div>
       </section>
