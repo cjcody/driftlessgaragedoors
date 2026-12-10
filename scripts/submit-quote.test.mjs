@@ -183,7 +183,7 @@ for (const [label, context, env] of [
 }
 
 test('returns the original quote reference for a duplicate with uncertain delivery', async t => {
-  const quoteReference = formatQuoteReference('12345678-1234-4abc-8abc-123456789013');
+  const quoteReference = formatQuoteReference('fedcba98-abcd-4abc-8abc-123456789013');
   setup(t, { script: Response.json({ ok: false, code: 'delivery_unknown', requestId: quote.requestId, quoteReference }) });
   assert.deepEqual(await submit(), { status: 502, ok: false, code: 'delivery_unknown', quoteReference });
 });
@@ -215,7 +215,7 @@ test('shows a safe quote reference for uncertain delivery and a distinct message
 });
 
 test('passes through the original reference on a confirmed duplicate', async t => {
-  const quoteReference = formatQuoteReference('12345678-1234-4abc-8abc-123456789013');
+  const quoteReference = formatQuoteReference('fedcba98-abcd-4abc-8abc-123456789013');
   setup(t, { script: Response.json({ ok: true, requestId: quote.requestId, quoteReference }) });
   assert.deepEqual(await submit(), { status: 200, ok: true, quoteReference });
   assert.deepEqual(await readQuoteSubmission(Response.json({ ok: true, quoteReference }), quote.requestId), { quoteReference });
@@ -225,9 +225,13 @@ test('a missing or malformed success reference cannot show confirmation', async 
   const script = Response.json({ ok: true, requestId: quote.requestId });
   setup(t, { script });
   assert.equal((await submit()).status, 502);
-  for (const quoteReference of [undefined, 'unexpected']) {
+  for (const quoteReference of [undefined, 'unexpected', `DGD-${quote.requestId.toUpperCase()}`, 'DGD-1234-5678-abcd']) {
     const result = await readQuoteSubmission(Response.json({ ok: true, quoteReference }), quote.requestId);
     assert.match(result.error, /could not confirm delivery/i);
     assert.equal(result.quoteReference, undefined);
   }
+});
+
+test('formats only the first 12 random hexadecimal digits of a UUIDv4', () => {
+  assert.equal(formatQuoteReference('a1b2c3d4-e5f6-4789-8abc-0123456789ab'), 'DGD-A1B2-C3D4-E5F6');
 });

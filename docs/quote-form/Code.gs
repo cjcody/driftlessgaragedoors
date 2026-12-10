@@ -108,7 +108,9 @@ function doPost(e) {
 }
 
 function formatQuoteReference_(requestId) {
-  return 'DGD-' + requestId.toUpperCase();
+  // Match shared/quote-reference.js using the first 48 random bits of the full UUID.
+  const hex = requestId.slice(0, 13).replace('-', '').toUpperCase();
+  return 'DGD-' + hex.slice(0, 4) + '-' + hex.slice(4, 8) + '-' + hex.slice(8);
 }
 
 function readQuoteRecord_(properties, key) {

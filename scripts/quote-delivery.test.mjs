@@ -192,3 +192,25 @@ test('a previously accepted business notification never resumes the old customer
     assert.equal(app.mail.length, 1);
   }
 });
+
+test('a display-reference collision does not merge unrelated deliveries or their retries', () => {
+  const app = setup();
+  const firstId = 'a1b2c3d4-e5f6-4789-8abc-0123456789ab';
+  const secondId = 'a1b2c3d4-e5f6-4abc-a123-987654321abc';
+  const secondFields = { fullName: 'Different quote' };
+  const first = app.post(firstId);
+  const second = app.post(secondId, secondFields);
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  assert.equal(first.quoteReference, 'DGD-A1B2-C3D4-E5F6');
+  assert.equal(second.quoteReference, first.quoteReference);
+  assert.equal(app.mail.length, 2);
+  assert.ok(app.mail[0].body.includes('fullName: Sample'));
+  assert.ok(app.mail[1].body.includes('fullName: Different quote'));
+
+  const retryId = randomUUID();
+  assert.equal(app.post(retryId, secondFields).quoteReference, second.quoteReference);
+  assert.equal(JSON.parse(app.properties.get('quote:' + retryId)).originalId, secondId);
+  assert.equal(app.post(firstId).quoteReference, first.quoteReference);
+  assert.equal(app.mail.length, 2);
+});
