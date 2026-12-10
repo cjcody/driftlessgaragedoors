@@ -1,8 +1,44 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import Navbar from './Navbar';
 import Footer from './Footer';
 import { Helmet } from 'react-helmet-async';
+import { Turnstile } from '@marsidev/react-turnstile';
+
+const siteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY;
+const turnstileOptions = {
+  action: 'quote_request',
+  appearance: 'interaction-only',
+  theme: 'dark',
+  size: 'compact',
+  responseField: false,
+  refreshExpired: 'manual',
+  refreshTimeout: 'manual',
+  retry: 'never'
+};
+
+const emptyForm = {
+  fullName: '',
+  phoneNumber: '',
+  emailAddress: '',
+  serviceAddress: '',
+  doorWidth: '',
+  doorHeight: '',
+  doorColor: '',
+  insulationRating: '',
+  windows: '',
+  constructionType: '',
+  operator: '',
+  additionalInfo: '',
+  website: '',
+  company: ''
+};
+
+const submissionErrors = {
+  invalid_form: 'Check the required fields, email address and door dimensions, then try again.',
+  verification_failed: 'Verification expired or could not be confirmed. Please try again.',
+  delivery_unknown: 'We could not confirm delivery. Try again with the same details, or contact us directly if the problem continues.'
+};
 
 function Contact() {
   // Slideshow images with responsive options
@@ -25,116 +61,72 @@ function Contact() {
     return () => clearInterval(interval);
   }, [slideshowImages.length]);
 
-  const [formData, setFormData] = useState({
-    fullName: '',
-    phoneNumber: '',
-    emailAddress: '',
-    serviceAddress: '',
-    doorWidth: '',
-    doorHeight: '',
-    doorColor: '',
-    insulationRating: '',
-    windows: '',
-    constructionType: '',
-    operator: '',
-    additionalInfo: '',
-    // Honeypot fields
-    website: '',
-    company: ''
-  });
-
+  const [formData, setFormData] = useState(emptyForm);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitStatus, setSubmitStatus] = useState(null);
+  const [submitError, setSubmitError] = useState(null);
+  const [token, setToken] = useState(null);
+  const [verificationError, setVerificationError] = useState(false);
+  const [widgetVersion, setWidgetVersion] = useState(0);
+  const widget = useRef(null);
+  const submitting = useRef(false);
+  const lastAttempt = useRef(null);
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
-    setFormData(prev => ({
-      ...prev,
-      [name]: value
-    }));
+    setFormData(prev => ({ ...prev, [name]: value }));
+  };
+
+  const resetVerification = () => {
+    setToken(null);
+    setVerificationError(false);
+    widget.current?.reset();
+  };
+
+  const failVerification = () => {
+    setToken(null);
+    setVerificationError(true);
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (submitting.current || !token) return;
     
-    // Honeypot validation - if honeypot fields are filled, it's likely spam
-    if (formData.website || formData.company) {
-      // Potential spam detected - honeypot fields filled
-      setSubmitStatus('success'); // Show success to spammer but don't actually submit
-      setFormData({
-        fullName: '',
-        phoneNumber: '',
-        emailAddress: '',
-        serviceAddress: '',
-        doorWidth: '',
-        doorHeight: '',
-        doorColor: '',
-        insulationRating: '',
-        windows: '',
-        constructionType: '',
-        operator: '',
-        additionalInfo: '',
-        website: '',
-        company: ''
-      });
-      return;
-    }
-    
+    submitting.current = true;
     setIsSubmitting(true);
     setSubmitStatus(null);
+    setSubmitError(null);
 
     try {
-      const url = 'https://script.google.com/macros/s/AKfycbwAKmqGyao5tIcUo9bqEKaYGjENJE3Qjd45Kxa-nLwQMvhh0RZEnRCftvwp-nizQiZU/exec';
-      
-      const cleanFormData = {
-        fullName: formData.fullName,
-        phoneNumber: formData.phoneNumber,
-        emailAddress: formData.emailAddress,
-        serviceAddress: formData.serviceAddress,
-        doorWidth: formData.doorWidth,
-        doorHeight: formData.doorHeight,
-        doorColor: formData.doorColor,
-        insulationRating: formData.insulationRating,
-        windows: formData.windows,
-        constructionType: formData.constructionType,
-        operator: formData.operator,
-        additionalInfo: formData.additionalInfo
-      };
-      
-      const formDataToSend = new FormData();
-      Object.keys(cleanFormData).forEach(key => {
-        if (cleanFormData[key]) {
-          formDataToSend.append(key, cleanFormData[key]);
-        }
-      });
-      
-      const response = await fetch(url, {
+      const fields = JSON.stringify(formData);
+      if (lastAttempt.current?.fields !== fields) {
+        lastAttempt.current = { fields, id: crypto.randomUUID() };
+      }
+      const response = await fetch('/.netlify/functions/submit-quote', {
         method: 'POST',
-        body: formDataToSend,
-        mode: 'no-cors'
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...formData,
+          turnstileToken: token,
+          requestId: lastAttempt.current.id
+        }),
+        signal: AbortSignal.timeout(22000)
       });
-      
-      setSubmitStatus('success');
-      setFormData({
-        fullName: '',
-        phoneNumber: '',
-        emailAddress: '',
-        serviceAddress: '',
-        doorWidth: '',
-        doorHeight: '',
-        doorColor: '',
-        insulationRating: '',
-        windows: '',
-        constructionType: '',
-        operator: '',
-        additionalInfo: '',
-        website: '',
-        company: ''
-      });
-    } catch (error) {
-      console.error('Error submitting form:', error);
-      setSubmitStatus('error');
+      const result = await response.json();
+      if (response.ok && result?.ok === true) {
+        lastAttempt.current = null;
+        setFormData(emptyForm);
+        setSubmitStatus('success');
+      } else {
+        setSubmitError(Object.hasOwn(submissionErrors, result?.code)
+          ? submissionErrors[result.code]
+          : 'We could not submit your request. Please try again or contact us directly.');
+      }
+    } catch {
+      setSubmitError(submissionErrors.delivery_unknown);
     } finally {
+      resetVerification();
+      submitting.current = false;
       setIsSubmitting(false);
     }
   };
@@ -383,10 +375,15 @@ function Contact() {
             </div>
             
             {/* Contact Form */}
-            <div className="lg:col-span-2 bg-black border border-gray-800 p-8 hover:border-red-500 transition-colors duration-300">
-              <h3 className="text-2xl font-bold text-white mb-6">REQUEST A QUOTE</h3>
+            <form
+              onSubmit={handleSubmit}
+              aria-busy={isSubmitting}
+              aria-labelledby="quote-heading"
+              className="lg:col-span-2 bg-black border border-gray-800 p-8 hover:border-red-500 transition-colors duration-300"
+            >
+              <h3 id="quote-heading" className="text-2xl font-bold text-white mb-6">REQUEST A QUOTE</h3>
 
-              <form onSubmit={handleSubmit} className="space-y-8">
+              <fieldset disabled={isSubmitting} className="min-w-0 space-y-8">
                 {/* Honeypot fields - hidden from users but visible to bots */}
                 <div style={{ display: 'none' }}>
                   <input 
@@ -414,10 +411,12 @@ function Contact() {
                   <h4 className="text-lg font-semibold text-white mb-4 border-b border-gray-700 pb-2">CUSTOMER INFORMATION</h4>
                   <div className="grid md:grid-cols-2 gap-6">
                     <div>
-                      <label className="block text-sm font-medium text-gray-300 mb-2">Full Name *</label>
+                      <label htmlFor="quote-fullName" className="block text-sm font-medium text-gray-300 mb-2">Full Name *</label>
                       <input 
                         type="text" 
+                        id="quote-fullName"
                         name="fullName"
+                        maxLength={120}
                         value={formData.fullName}
                         onChange={handleInputChange}
                         required 
@@ -426,10 +425,12 @@ function Contact() {
                       />
                     </div>
                     <div>
-                      <label className="block text-sm font-medium text-gray-300 mb-2">Phone Number</label>
+                      <label htmlFor="quote-phoneNumber" className="block text-sm font-medium text-gray-300 mb-2">Phone Number</label>
                       <input 
                         type="tel" 
+                        id="quote-phoneNumber"
                         name="phoneNumber"
+                        maxLength={40}
                         value={formData.phoneNumber}
                         onChange={handleInputChange}
                         className="w-full px-4 py-3 bg-gray-700 border border-gray-600 text-white rounded-none focus:ring-2 focus:ring-red-500 focus:border-transparent" 
@@ -437,10 +438,12 @@ function Contact() {
                       />
                     </div>
                     <div>
-                      <label className="block text-sm font-medium text-gray-300 mb-2">Email Address *</label>
+                      <label htmlFor="quote-emailAddress" className="block text-sm font-medium text-gray-300 mb-2">Email Address *</label>
                       <input 
                         type="email" 
+                        id="quote-emailAddress"
                         name="emailAddress"
+                        maxLength={254}
                         value={formData.emailAddress}
                         onChange={handleInputChange}
                         required 
@@ -449,10 +452,12 @@ function Contact() {
                       />
                     </div>
                     <div>
-                      <label className="block text-sm font-medium text-gray-300 mb-2">Service Address</label>
+                      <label htmlFor="quote-serviceAddress" className="block text-sm font-medium text-gray-300 mb-2">Service Address</label>
                       <input 
                         type="text" 
+                        id="quote-serviceAddress"
                         name="serviceAddress"
+                        maxLength={300}
                         value={formData.serviceAddress}
                         onChange={handleInputChange}
                         className="w-full px-4 py-3 bg-gray-700 border border-gray-600 text-white rounded-none focus:ring-2 focus:ring-red-500 focus:border-transparent" 
@@ -469,10 +474,11 @@ function Contact() {
                   {/* Door Size */}
                   <div className="grid md:grid-cols-2 gap-6 mb-6">
                     <div>
-                      <label className="block text-sm font-medium text-gray-300 mb-2">Door Width (feet) *</label>
+                      <label htmlFor="quote-doorWidth" className="block text-sm font-medium text-gray-300 mb-2">Door Width (feet) *</label>
                       <input 
                         type="number" 
-                        step="0.1" 
+                        step="0.1" min="0.1" max="100"
+                        id="quote-doorWidth"
                         name="doorWidth"
                         value={formData.doorWidth}
                         onChange={handleInputChange}
@@ -482,10 +488,11 @@ function Contact() {
                       />
                     </div>
                     <div>
-                      <label className="block text-sm font-medium text-gray-300 mb-2">Door Height (feet) *</label>
+                      <label htmlFor="quote-doorHeight" className="block text-sm font-medium text-gray-300 mb-2">Door Height (feet) *</label>
                       <input 
                         type="number" 
-                        step="0.1" 
+                        step="0.1" min="0.1" max="100"
+                        id="quote-doorHeight"
                         name="doorHeight"
                         value={formData.doorHeight}
                         onChange={handleInputChange}
@@ -498,8 +505,9 @@ function Contact() {
 
                   {/* Door Color */}
                   <div className="mb-6">
-                    <label className="block text-sm font-medium text-gray-300 mb-2">Door Color *</label>
+                    <label htmlFor="quote-doorColor" className="block text-sm font-medium text-gray-300 mb-2">Door Color *</label>
                     <select 
+                      id="quote-doorColor"
                       name="doorColor"
                       value={formData.doorColor}
                       onChange={handleInputChange}
@@ -514,8 +522,9 @@ function Contact() {
 
                   {/* Insulation Rating */}
                   <div className="mb-6">
-                    <label className="block text-sm font-medium text-gray-300 mb-2">Insulation Rating *</label>
+                    <label htmlFor="quote-insulationRating" className="block text-sm font-medium text-gray-300 mb-2">Insulation Rating *</label>
                     <select 
+                      id="quote-insulationRating"
                       name="insulationRating"
                       value={formData.insulationRating}
                       onChange={handleInputChange}
@@ -532,8 +541,9 @@ function Contact() {
 
                   {/* Windows */}
                   <div className="mb-6">
-                    <label className="block text-sm font-medium text-gray-300 mb-2">Windows *</label>
+                    <label htmlFor="quote-windows" className="block text-sm font-medium text-gray-300 mb-2">Windows *</label>
                     <select 
+                      id="quote-windows"
                       name="windows"
                       value={formData.windows}
                       onChange={handleInputChange}
@@ -549,8 +559,9 @@ function Contact() {
 
                   {/* Construction Type */}
                   <div className="mb-6">
-                    <label className="block text-sm font-medium text-gray-300 mb-2">Construction Type *</label>
+                    <label htmlFor="quote-constructionType" className="block text-sm font-medium text-gray-300 mb-2">Construction Type *</label>
                     <select 
+                      id="quote-constructionType"
                       name="constructionType"
                       value={formData.constructionType}
                       onChange={handleInputChange}
@@ -565,8 +576,9 @@ function Contact() {
 
                   {/* Operator */}
                   <div className="mb-6">
-                    <label className="block text-sm font-medium text-gray-300 mb-2">Operator *</label>
+                    <label htmlFor="quote-operator" className="block text-sm font-medium text-gray-300 mb-2">Operator *</label>
                     <select 
+                      id="quote-operator"
                       name="operator"
                       value={formData.operator}
                       onChange={handleInputChange}
@@ -582,10 +594,12 @@ function Contact() {
 
                 {/* Additional Information */}
                 <div>
-                  <label className="block text-sm font-medium text-gray-300 mb-2">Additional Information</label>
+                  <label htmlFor="quote-additionalInfo" className="block text-sm font-medium text-gray-300 mb-2">Additional Information</label>
                   <textarea 
                     rows="4" 
+                    id="quote-additionalInfo"
                     name="additionalInfo"
+                    maxLength={2000}
                     value={formData.additionalInfo}
                     onChange={handleInputChange}
                     className="w-full px-4 py-3 bg-gray-700 border border-gray-600 text-white rounded-none focus:ring-2 focus:ring-red-500 focus:border-transparent" 
@@ -594,11 +608,51 @@ function Contact() {
                 </div>
 
                 <div>
+                  {siteKey ? (
+                    <Turnstile
+                      key={widgetVersion}
+                      ref={widget}
+                      siteKey={siteKey}
+                      options={turnstileOptions}
+                      onSuccess={(value) => {
+                        setToken(value);
+                        setVerificationError(false);
+                      }}
+                      onExpire={resetVerification}
+                      onTimeout={failVerification}
+                      onError={failVerification}
+                      scriptOptions={{ onError: failVerification }}
+                      onUnsupported={failVerification}
+                    />
+                  ) : (
+                    <p role="status" className="text-red-200">Online verification is unavailable. Please contact us directly.</p>
+                  )}
+                  {siteKey && !token && !verificationError && (
+                    <p role="status" className="text-sm text-gray-300">Waiting for security verification.</p>
+                  )}
+                  {verificationError && (
+                    <p role="status" className="text-sm text-red-200">Security verification could not complete.</p>
+                  )}
+                  {siteKey && !token && (
+                    <button
+                      type="button"
+                      className="mt-2 text-sm text-white underline"
+                      onClick={() => {
+                        setVerificationError(false);
+                        setWidgetVersion(version => version + 1);
+                      }}
+                    >
+                      Retry verification
+                    </button>
+                  )}
+                </div>
+
+                <div>
                   <button 
                     type="submit" 
-                    disabled={isSubmitting}
+                    disabled={isSubmitting || !token}
                     className={`w-full py-4 rounded-none font-bold text-lg transition-colors duration-200 border-2 ${
-                      isSubmitting 
+                      isSubmitting || !token
                         ? 'bg-gray-600 border-gray-600 text-gray-400 cursor-not-allowed' 
                         : 'bg-red-600 hover:bg-red-700 text-white border-red-600 hover:border-red-700'
                     }`}
@@ -606,21 +660,21 @@ function Contact() {
                     {isSubmitting ? 'SUBMITTING...' : 'REQUEST QUOTE'}
                   </button>
                 </div>
-              </form>
+              </fieldset>
 
               {/* Success/Error Messages */}
               {submitStatus === 'success' && (
-                <div className="mt-6 p-4 bg-green-900 border border-green-600 text-green-100 rounded">
+                <div role="status" className="mt-6 p-4 bg-green-900 border border-green-600 text-green-100 rounded">
                   Thank you! Your quote request has been submitted successfully. We'll contact you within 24-48 hours. Please check your spam folder for the confirmation email.
                 </div>
               )}
               
-              {submitStatus === 'error' && (
-                <div className="mt-6 p-4 bg-red-900 border border-red-600 text-red-100 rounded">
-                  There was an error submitting your request. Please try again or contact us directly.
+              {submitError && (
+                <div role="alert" className="mt-6 p-4 bg-red-900 border border-red-600 text-red-100 rounded">
+                  {submitError}
                 </div>
               )}
-            </div>
+            </form>
           </div>
         </div>
       </section>
