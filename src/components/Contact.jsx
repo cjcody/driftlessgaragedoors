@@ -4,6 +4,7 @@ import Navbar from './Navbar';
 import Footer from './Footer';
 import { Helmet } from 'react-helmet-async';
 import { Turnstile } from '@marsidev/react-turnstile';
+import { quoteSubmissionError, uncertainQuoteDelivery } from './quoteResponse';
 
 const siteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY;
 const turnstileOptions = {
@@ -34,12 +35,6 @@ const emptyForm = {
   company: ''
 };
 
-const submissionErrors = {
-  invalid_form: 'Check the required fields, email address and door dimensions, then try again.',
-  verification_failed: 'Verification expired or could not be confirmed. Please try again.',
-  delivery_unknown: 'We could not confirm delivery. Try again with the same details, or contact us directly if the problem continues.'
-};
-
 function Contact() {
   // Slideshow images with responsive options
   const slideshowImages = [
@@ -68,12 +63,21 @@ function Contact() {
   const [token, setToken] = useState(null);
   const [verificationError, setVerificationError] = useState(false);
   const [widgetVersion, setWidgetVersion] = useState(0);
+  const [requestId, setRequestId] = useState(() => globalThis.crypto?.randomUUID?.());
   const widget = useRef(null);
   const submitting = useRef(false);
-  const lastAttempt = useRef(null);
+  const attempted = useRef(false);
+
+  const startNewRequest = () => {
+    attempted.current = false;
+    setToken(null);
+    setVerificationError(false);
+    setRequestId(crypto.randomUUID());
+  };
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
+    if (attempted.current) startNewRequest();
     setFormData(prev => ({ ...prev, [name]: value }));
   };
 
@@ -90,42 +94,39 @@ function Contact() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (submitting.current || !token) return;
+    if (submitting.current || !token || token.requestId !== requestId) return;
     
     submitting.current = true;
+    attempted.current = true;
     setIsSubmitting(true);
     setSubmitStatus(null);
     setSubmitError(null);
 
+    let completed = false;
     try {
-      const fields = JSON.stringify(formData);
-      if (lastAttempt.current?.fields !== fields) {
-        lastAttempt.current = { fields, id: crypto.randomUUID() };
-      }
       const response = await fetch('/.netlify/functions/submit-quote', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...formData,
-          turnstileToken: token,
-          requestId: lastAttempt.current.id
+          turnstileToken: token.value,
+          requestId
         }),
         signal: AbortSignal.timeout(22000)
       });
-      const result = await response.json();
-      if (response.ok && result?.ok === true) {
-        lastAttempt.current = null;
+      const error = await quoteSubmissionError(response, requestId);
+      if (error) {
+        setSubmitError(error);
+      } else {
+        completed = true;
+        startNewRequest();
         setFormData(emptyForm);
         setSubmitStatus('success');
-      } else {
-        setSubmitError(Object.hasOwn(submissionErrors, result?.code)
-          ? submissionErrors[result.code]
-          : 'We could not submit your request. Please try again or contact us directly.');
       }
     } catch {
-      setSubmitError(submissionErrors.delivery_unknown);
+      setSubmitError(uncertainQuoteDelivery(requestId));
     } finally {
-      resetVerification();
+      if (!completed) resetVerification();
       submitting.current = false;
       setIsSubmitting(false);
     }
@@ -608,14 +609,14 @@ function Contact() {
                 </div>
 
                 <div>
-                  {siteKey ? (
+                  {siteKey && requestId ? (
                     <Turnstile
-                      key={widgetVersion}
+                      key={`${requestId}-${widgetVersion}`}
                       ref={widget}
                       siteKey={siteKey}
-                      options={turnstileOptions}
+                      options={{ ...turnstileOptions, cData: requestId }}
                       onSuccess={(value) => {
-                        setToken(value);
+                        setToken({ value, requestId });
                         setVerificationError(false);
                       }}
                       onExpire={resetVerification}
@@ -627,13 +628,13 @@ function Contact() {
                   ) : (
                     <p role="status" className="text-red-200">Online verification is unavailable. Please contact us directly.</p>
                   )}
-                  {siteKey && !token && !verificationError && (
+                  {siteKey && requestId && !token && !verificationError && (
                     <p role="status" className="text-sm text-gray-300">Waiting for security verification.</p>
                   )}
                   {verificationError && (
                     <p role="status" className="text-sm text-red-200">Security verification could not complete.</p>
                   )}
-                  {siteKey && !token && (
+                  {siteKey && requestId && !token && (
                     <button
                       type="button"
                       className="mt-2 text-sm text-white underline"
@@ -650,7 +651,7 @@ function Contact() {
                 <div>
                   <button 
                     type="submit" 
-                    disabled={isSubmitting || !token}
+                    disabled={isSubmitting || !token || token.requestId !== requestId}
                     className={`w-full py-4 rounded-none font-bold text-lg transition-colors duration-200 border-2 ${
                       isSubmitting || !token
                         ? 'bg-gray-600 border-gray-600 text-gray-400 cursor-not-allowed' 

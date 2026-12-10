@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import handler from '../netlify/functions/submit-quote.mjs';
+import { quoteSubmissionError } from '../src/components/quoteResponse.js';
+import handler, { config } from '../netlify/functions/submit-quote.mjs';
 
 const deployment = 'https://script.google.com/macros/s/sample-secured-deployment/exec';
+const previewDeployment = 'https://script.google.com/macros/s/sample-preview-deployment/exec';
+// Public deployment identifier from the previous frontend. All requests in this file are mocked.
+const legacyDeploymentId = 'AKfycbwAKmqGyao5tIcUo9bqEKaYGjENJE3Qjd45Kxa-nLwQMvhh0RZEnRCftvwp-nizQiZU';
+const previewContext = { deploy: { context: 'deploy-preview' } };
+const productionContext = { deploy: { context: 'production' } };
 const redirect = 'https://script.googleusercontent.com/macros/echo?sample=response';
 const verify = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 const hostname = 'quote.example.test';
@@ -17,7 +23,8 @@ const quote = {
 
 function setup(t, responses = {}, env = {}) {
   const settings = {
-    CONTEXT: 'production', NETLIFY_DEV: '', TURNSTILE_SECRET_KEY: 'simulated-production-key',
+    QUOTE_PREVIEW_SCRIPT_ID: 'sample-preview-deployment', QUOTE_PRODUCTION_SCRIPT_ID: 'sample-secured-deployment',
+    NETLIFY_DEV: '', TURNSTILE_SECRET_KEY: 'simulated-production-key',
     TURNSTILE_ALLOWED_HOSTNAMES: hostname, GOOGLE_SCRIPT_URL: deployment,
     FORM_SHARED_SECRET: 'simulated-server-secret', ...env,
   };
@@ -35,8 +42,10 @@ function setup(t, responses = {}, env = {}) {
       case verify:
         assert.equal(options.body.get('response'), quote.turnstileToken);
         assert.equal(options.body.get('secret'), settings.TURNSTILE_SECRET_KEY);
-        return Response.json(responses.verify ?? { success: true, hostname, action: 'quote_request' });
+        return Response.json(responses.verify ?? { success: true, hostname, action: 'quote_request', cdata: quote.requestId });
       case deployment:
+      case previewDeployment:
+        assert.equal(options.body.get('mode'), String(url) === previewDeployment ? 'preview' : 'production');
         assert.equal(options.method, 'POST');
         assert.equal(options.redirect, 'manual');
         assert.equal(options.body.get('sharedSecret'), settings.FORM_SHARED_SECRET);
@@ -58,11 +67,11 @@ function setup(t, responses = {}, env = {}) {
   });
 }
 
-async function submit({ input = quote, method = 'POST', type = 'application/json', raw } = {}) {
+async function submit({ input = quote, method = 'POST', type = 'application/json', raw, context = productionContext } = {}) {
   const response = await handler(new Request('http://localhost/.netlify/functions/submit-quote', {
     method, headers: { 'Content-Type': type },
     body: method === 'POST' ? (raw ?? JSON.stringify(input)) : undefined,
-  }));
+  }), context);
   return { status: response.status, ...await response.json() };
 }
 
@@ -95,6 +104,8 @@ for (const [label, verification] of [
   ['expired or reused token', { success: false, 'error-codes': ['timeout-or-duplicate'] }],
   ['wrong host', { success: true, hostname: 'wrong.example.test', action: 'quote_request' }],
   ['wrong action', { success: true, hostname, action: 'login' }],
+  ['wrong cData', { success: true, hostname, action: 'quote_request', cdata: 'wrong-request' }],
+  ['missing cData', { success: true, hostname, action: 'quote_request' }],
   ['dummy response in production', { success: true, hostname: 'example.com' }],
 ]) {
   test('rejects ' + label, async t => {
@@ -106,17 +117,17 @@ for (const [label, verification] of [
 
 test('permits the dummy response only with the local mock config', async t => {
   const fetch = setup(t, { verify: { success: true, hostname: 'example.com' } }, {
-    CONTEXT: 'dev', NETLIFY_DEV: 'true', GOOGLE_SCRIPT_URL: 'http://127.0.0.1:8788/exec', TURNSTILE_SECRET_KEY: testSecret,
+    NETLIFY_DEV: 'true', GOOGLE_SCRIPT_URL: 'http://127.0.0.1:8788/exec', TURNSTILE_SECRET_KEY: testSecret,
   });
-  assert.equal((await submit()).status, 200);
+  assert.equal((await submit({ context: { deploy: { context: 'dev' } } })).status, 200);
   assert.equal(fetch.mock.callCount(), 2);
 });
 
 for (const env of [
   { TURNSTILE_SECRET_KEY: testSecret },
   { GOOGLE_SCRIPT_URL: 'http://127.0.0.1:8788/exec' },
-  { CONTEXT: 'dev', NETLIFY_DEV: 'true', TURNSTILE_SECRET_KEY: testSecret },
-  { CONTEXT: 'deploy-preview', NETLIFY_DEV: 'true', TURNSTILE_SECRET_KEY: testSecret },
+  { NETLIFY_DEV: 'true', TURNSTILE_SECRET_KEY: testSecret },
+  { NETLIFY_DEV: 'true', GOOGLE_SCRIPT_URL: 'http://127.0.0.1:8788/exec', TURNSTILE_SECRET_KEY: testSecret },
 ]) {
   test('rejects unsafe environment config ' + Object.keys(env).join('+'), async t => {
     const fetch = setup(t, {}, env);
@@ -143,5 +154,61 @@ for (const [label, script, status] of [
 test('returns a timeout response on a mail timeout', async t => {
   const fetch = setup(t);
   fetch.mock.mockImplementationOnce(async () => { throw new DOMException('timeout', 'TimeoutError'); }, 1);
-  assert.deepEqual(await submit(), { status: 504, ok: false, code: 'delivery_unknown' });
+  assert.deepEqual(await submit(), { status: 504, ok: false, code: 'delivery_unknown', quoteReference: quote.requestId });
+});
+
+test('uses the destination approved for the trusted preview context', async t => {
+  const fetch = setup(t, {}, { GOOGLE_SCRIPT_URL: previewDeployment });
+  assert.equal((await submit({ context: previewContext })).status, 200);
+  assert.equal(fetch.mock.callCount(), 3);
+});
+
+for (const [label, context, env] of [
+  ['preview with production destination', previewContext, {}],
+  ['production with preview destination', productionContext, { GOOGLE_SCRIPT_URL: previewDeployment }],
+  ['preview without its destination approval', previewContext,
+    { GOOGLE_SCRIPT_URL: previewDeployment, QUOTE_PREVIEW_SCRIPT_ID: '' }],
+  ['both contexts approved for the same destination', previewContext, { QUOTE_PREVIEW_SCRIPT_ID: 'sample-secured-deployment' }],
+  ['missing context', {}, {}],
+  ['unexpected context', { deploy: { context: 'branch-deploy' } }, {}],
+  ['legacy destination despite matching approval', productionContext,
+    { GOOGLE_SCRIPT_URL: `https://script.google.com/macros/s/${legacyDeploymentId}/exec`, QUOTE_PRODUCTION_SCRIPT_ID: legacyDeploymentId }],
+]) {
+  test('fails closed for ' + label, async t => {
+    const fetch = setup(t, {}, env);
+    assert.equal((await submit({ context })).status, 503);
+    assert.equal(fetch.mock.callCount(), 0);
+  });
+}
+
+test('returns the original quote reference for a duplicate with uncertain delivery', async t => {
+  const quoteReference = '12345678-1234-4abc-8abc-123456789013';
+  setup(t, { script: Response.json({ ok: false, code: 'delivery_unknown', requestId: quote.requestId, quoteReference }) });
+  assert.deepEqual(await submit(), { status: 502, ok: false, code: 'delivery_unknown', quoteReference });
+});
+
+test('uses the request ID if the delivery reference is unsafe', async t => {
+  setup(t, {
+    script: Response.json({
+      ok: false, code: 'delivery_unknown', requestId: quote.requestId, quoteReference: 'unexpected text',
+    }),
+  });
+  assert.equal((await submit()).quoteReference, quote.requestId);
+});
+
+test('sets the native rate limit on the function and handles platform HTML responses', async () => {
+  assert.deepEqual(config, {
+    rateLimit: { windowLimit: 10, windowSize: 60, aggregateBy: ['ip', 'domain'] },
+  });
+  const response = new Response('<h1>Too many requests</h1>', { status: 429 });
+  assert.match(await quoteSubmissionError(response, quote.requestId), /wait at least a minute/);
+  assert.equal(response.bodyUsed, false);
+});
+
+test('shows a safe quote reference for uncertain delivery and a distinct message for retryable mail failures', async () => {
+  const response = Response.json({ code: 'delivery_unknown', quoteReference: 'unexpected text' }, { status: 502 });
+  const message = await quoteSubmissionError(response, quote.requestId);
+  assert.ok(message.includes(quote.requestId));
+  assert.doesNotMatch(message, /unexpected text|try again/);
+  assert.match(await quoteSubmissionError(Response.json({ code: 'busy' }, { status: 503 }), quote.requestId), /try again/);
 });

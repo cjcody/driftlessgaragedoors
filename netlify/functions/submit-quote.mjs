@@ -1,3 +1,11 @@
+import { createHash } from 'node:crypto';
+
+export const config = {
+  rateLimit: { windowLimit: 10, windowSize: 60, aggregateBy: ['ip', 'domain'] },
+};
+
+// SHA-256 of the deployment ID used by the legacy, unauthenticated form.
+const LEGACY_DEPLOYMENT_HASH = 'a09a96bbd6cb0a8516412368387ccbf6af92edd079b7c091bf510d246660184e';
 const MAX_REQUEST_BYTES = 16 * 1024;
 const ACTION = 'quote_request';
 const SITEVERIFY = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
@@ -17,8 +25,8 @@ const OPTIONS = {
   operator: ['new-operator', 'rehook-existing'],
 };
 
-function reply(status, code, headers) {
-  return Response.json(status === 200 ? { ok: true } : { ok: false, code }, {
+function reply(status, code, headers, quoteReference) {
+  return Response.json(status === 200 ? { ok: true } : { ok: false, code, ...(quoteReference && { quoteReference }) }, {
     status,
     headers: { 'Cache-Control': 'no-store', ...headers },
   });
@@ -52,27 +60,32 @@ function validateFields(input) {
   return fields;
 }
 
-function readConfig() {
-  const { CONTEXT, NETLIFY_DEV, TURNSTILE_SECRET_KEY: turnstileSecret, FORM_SHARED_SECRET: sharedSecret,
-    GOOGLE_SCRIPT_URL, TURNSTILE_ALLOWED_HOSTNAMES } = process.env;
-
-  const local = NETLIFY_DEV === 'true' && (!CONTEXT || CONTEXT === 'dev');
+function readConfig(deployContext) {
+  const { NETLIFY_DEV, TURNSTILE_SECRET_KEY: turnstileSecret, FORM_SHARED_SECRET: sharedSecret,
+    GOOGLE_SCRIPT_URL, TURNSTILE_ALLOWED_HOSTNAMES,
+    QUOTE_PREVIEW_SCRIPT_ID, QUOTE_PRODUCTION_SCRIPT_ID } = process.env;
+  const local = NETLIFY_DEV === 'true' && (!deployContext || deployContext === 'dev');
   const testSecret = TEST_SECRET.test(turnstileSecret ?? '');
   const hostnames = (TURNSTILE_ALLOWED_HOSTNAMES ?? '').split(',').map(value => value.trim().toLowerCase());
-  if (!turnstileSecret || !sharedSecret || !hostnames.every(host => /^[a-z0-9.-]+$/.test(host))) {
-    return null;
-  }
+  if (!turnstileSecret?.trim() || !sharedSecret?.trim() ||
+      !hostnames.every(host => /^[a-z0-9.-]+$/.test(host))) return null;
 
   const url = new URL(GOOGLE_SCRIPT_URL);
   if (url.username || url.password || url.search || url.hash) return null;
   if (local) {
-    // Dev can only use the loopback mock. Cloudflare test keys are restricted to that path.
-    if (!testSecret || url.origin !== 'http://127.0.0.1:8788') return null;
-  } else if (testSecret || url.origin !== 'https://script.google.com' ||
-      !/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url.pathname)) {
-    return null;
+    if (!testSecret || url.href !== 'http://127.0.0.1:8788/exec') return null;
+    return { local, turnstileSecret, sharedSecret, url, mode: 'preview' };
   }
-  return { local, turnstileSecret, sharedSecret, hostnames, url };
+
+  if (NETLIFY_DEV === 'true' || testSecret || url.origin !== 'https://script.google.com') return null;
+  if (deployContext !== 'deploy-preview' && deployContext !== 'production') return null;
+
+  const mode = deployContext === 'deploy-preview' ? 'preview' : 'production';
+  const id = /^\/macros\/s\/([A-Za-z0-9_-]+)\/exec$/.exec(url.pathname)?.[1];
+  const approvedId = mode === 'preview' ? QUOTE_PREVIEW_SCRIPT_ID : QUOTE_PRODUCTION_SCRIPT_ID;
+  if (!id || id !== approvedId || QUOTE_PREVIEW_SCRIPT_ID === QUOTE_PRODUCTION_SCRIPT_ID ||
+      createHash('sha256').update(id).digest('hex') === LEGACY_DEPLOYMENT_HASH) return null;
+  return { local, turnstileSecret, sharedSecret, hostnames, url, mode };
 }
 
 async function readBody(request) {
@@ -110,7 +123,7 @@ async function sendToScript(config, fields, requestId) {
   const signal = AbortSignal.timeout(12000);
   let response = await fetch(config.url, {
     method: 'POST',
-    body: new URLSearchParams({ ...fields, requestId, sharedSecret: config.sharedSecret }),
+    body: new URLSearchParams({ ...fields, requestId, mode: config.mode, sharedSecret: config.sharedSecret }),
     redirect: 'manual',
     signal,
   });
@@ -127,7 +140,7 @@ async function sendToScript(config, fields, requestId) {
   return readJson(response);
 }
 
-export default async function handler(request) {
+export default async function handler(request, context) {
   if (request.method !== 'POST') return reply(405, 'method_not_allowed', { Allow: 'POST' });
   if (Number(request.headers.get('content-length')) > MAX_REQUEST_BYTES) return reply(413, 'request_too_large');
   if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
@@ -143,6 +156,7 @@ export default async function handler(request) {
   if (!fields || typeof input.requestId !== 'string' || !UUID.test(input.requestId)) {
     return reply(400, 'invalid_form');
   }
+  const requestId = input.requestId.toLowerCase();
   const token = input.turnstileToken;
   if (typeof token !== 'string' || !token.trim() || token.length > 2048) {
     return reply(400, 'verification_failed');
@@ -150,7 +164,7 @@ export default async function handler(request) {
 
   let config;
   try {
-    config = readConfig();
+    config = readConfig(context?.deploy?.context);
   } catch {
     return reply(503, 'unavailable');
   }
@@ -174,20 +188,27 @@ export default async function handler(request) {
   }
   // Successful dummy responses always use example.com and omit action.
   const expectedChallenge = config.local
-    ? verified.hostname === 'example.com' && verified.action === undefined
-    : config.hostnames.includes(verified.hostname) && verified.action === ACTION;
+    ? verified.hostname === 'example.com' && verified.action === undefined && verified.cdata === undefined
+    : config.hostnames.includes(verified.hostname) && verified.action === ACTION && verified.cdata === requestId;
   if (!verified.success || !expectedChallenge) return reply(403, 'verification_failed');
 
   try {
-    const result = await sendToScript(config, fields, input.requestId);
-    if (result?.ok === true && result.requestId === input.requestId) return reply(200);
-    if (result?.ok === false && result.requestId === input.requestId) {
-      if (result.code === 'invalid_request') return reply(400, 'invalid_form');
-      if (result.code === 'busy' || result.code === 'mail_unavailable') return reply(503, 'mail_unavailable');
-      if (result.code === 'delivery_unknown') return reply(502, 'delivery_unknown');
+    const result = await sendToScript(config, fields, requestId);
+    if (result?.requestId === requestId) {
+      if (result.ok === true) return reply(200);
+      if (result.ok === false) {
+        if (result.code === 'invalid_request') return reply(400, 'invalid_form');
+        if (result.code === 'busy' || result.code === 'mail_unavailable') return reply(503, result.code);
+        if (result.code === 'config_unavailable') return reply(503, 'unavailable');
+        if (result.code === 'delivery_unknown' && typeof result.quoteReference === 'string' &&
+            UUID.test(result.quoteReference)) {
+          return reply(502, 'delivery_unknown', undefined, result.quoteReference.toLowerCase());
+        }
+      }
     }
-    return reply(502, 'delivery_unknown');
+    if (result?.ok === false && result.code === 'unauthorized') return reply(503, 'unavailable');
+    return reply(502, 'delivery_unknown', undefined, requestId);
   } catch (error) {
-    return reply(error.name === 'TimeoutError' ? 504 : 502, 'delivery_unknown');
+    return reply(error.name === 'TimeoutError' ? 504 : 502, 'delivery_unknown', undefined, requestId);
   }
 }
