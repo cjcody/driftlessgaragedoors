@@ -1,7 +1,13 @@
 [build]
   publish = "dist"
   command = "npm run build"
- 
+
+[dev]
+  framework = "#static"
+  port = 8888
+  publish = "dist"
+  autoLaunch = false
+
 [[redirects]]
   from = "/*"
   to = "/index.html"
@@ -17,7 +23,7 @@
     Referrer-Policy = "strict-origin-when-cross-origin"
     Permissions-Policy = "camera=(), microphone=(), geolocation=()"
     # app.netlify.com: Deploy Preview drawer iframe (not used by the Facebook feed)
-    Content-Security-Policy = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' data: https://script.google.com https://connect.facebook.net https://*.facebook.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: https://*.facebook.com; font-src 'self'; connect-src 'self' https://script.google.com https://docs.google.com https://*.googleusercontent.com https://*.googleapis.com https://*.facebook.com https://app.netlify.com https://*.netlify.app; frame-src 'self' https://*.facebook.com https://app.netlify.com;"
+    Content-Security-Policy = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' data: https://challenges.cloudflare.com https://connect.facebook.net https://*.facebook.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: https://*.facebook.com; font-src 'self'; connect-src 'self' https://challenges.cloudflare.com https://*.facebook.com https://app.netlify.com https://*.netlify.app; frame-src 'self' https://challenges.cloudflare.com https://*.facebook.com https://app.netlify.com;"
 
 # Cache static assets
 [[headers]]

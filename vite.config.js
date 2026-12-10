@@ -1,8 +1,21 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 
+const requireHostedTurnstileKey = {
+  name: 'require-hosted-turnstile-key',
+  apply: 'build',
+  configResolved({ mode, envDir }) {
+    if (process.env.NETLIFY !== 'true' || process.env.CONTEXT === 'dev') return;
+    const key = loadEnv(mode, envDir, 'VITE_').VITE_TURNSTILE_SITE_KEY;
+    if (!key?.trim() || /^[123]x0{20}(?:AA|AB|BB|FF)$/.test(key.trim()) ||
+        key === 'replace-with-site-key') {
+      throw new Error('Set a real VITE_TURNSTILE_SITE_KEY for this hosted Netlify build.');
+    }
+  }
+};
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), requireHostedTurnstileKey],
   server: {
     open: true,
     host: '0.0.0.0',

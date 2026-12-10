@@ -29,6 +29,8 @@ A modern web development template using **React**, **Vite**, and **Tailwind CSS*
    npm run dev
    ```
 
+For local quote form testing and deployment setup, see the [secure quote form guide](docs/quote-form/README.md).
+
 ## React + Tailwind Integration
 
 This template is pre-configured for React development with Tailwind CSS. You can start building components immediately:
