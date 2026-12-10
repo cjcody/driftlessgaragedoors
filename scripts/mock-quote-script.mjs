@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { formatQuoteReference, QUOTE_REQUEST_ID } from '../shared/quote-reference.js';
 
 const { FORM_SHARED_SECRET, QUOTE_MOCK_MODE = 'success' } = process.env;
 if (!FORM_SHARED_SECRET) throw new Error('Set FORM_SHARED_SECRET in the local .env file.');
@@ -27,6 +28,11 @@ createServer(async (request, response) => {
     return;
   }
 
+  if (!QUOTE_REQUEST_ID.test(requestId ?? '')) {
+    response.end(JSON.stringify({ ok: false, requestId, code: 'invalid_request' }));
+    return;
+  }
+
   switch (QUOTE_MOCK_MODE) {
     case 'failure':
       response.writeHead(500).end('{}');
@@ -41,7 +47,7 @@ createServer(async (request, response) => {
       setTimeout(() => response.end('{}'), 14000).unref();
       break;
     default:
-      response.end(JSON.stringify({ ok: true, requestId }));
+      response.end(JSON.stringify({ ok: true, requestId, quoteReference: formatQuoteReference(requestId) }));
   }
 }).listen(8788, '127.0.0.1', () => {
   console.log('Local quote email mock listening on http://127.0.0.1:8788/exec');

@@ -1,4 +1,4 @@
-const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+import { formatQuoteReference, isQuoteReference } from '../../shared/quote-reference.js';
 
 const errors = {
   rate_limited: 'Too many quote attempts. Please wait at least a minute and try again.',
@@ -10,20 +10,21 @@ const errors = {
   unavailable: 'Online quotes are temporarily unavailable. Please contact us directly.'
 };
 
-export function uncertainQuoteDelivery(reference) {
+export function uncertainQuoteDelivery(requestId, reference = formatQuoteReference(requestId)) {
   return `We could not confirm delivery. Contact us directly with quote reference ${reference} so we can check its status.`;
 }
 
-export async function quoteSubmissionError(response, requestId) {
-  if (response.status === 429) return errors.rate_limited;
+export async function readQuoteSubmission(response, requestId) {
+  if (response.status === 429) return { error: errors.rate_limited };
 
   const result = await response.json();
-  if (response.ok && result?.ok === true) return null;
-  if (result?.code === 'delivery_unknown') {
-    const reference = typeof result.quoteReference === 'string' && UUID.test(result.quoteReference)
-      ? result.quoteReference : requestId;
-    return uncertainQuoteDelivery(reference);
+  if (response.ok && result?.ok === true && isQuoteReference(result.quoteReference)) {
+    return { quoteReference: result.quoteReference };
   }
-  if (Object.hasOwn(errors, result?.code)) return errors[result.code];
-  return uncertainQuoteDelivery(requestId);
+  if (result?.code === 'delivery_unknown') {
+    const reference = isQuoteReference(result.quoteReference) ? result.quoteReference : undefined;
+    return { error: uncertainQuoteDelivery(requestId, reference) };
+  }
+  if (Object.hasOwn(errors, result?.code)) return { error: errors[result.code] };
+  return { error: uncertainQuoteDelivery(requestId) };
 }

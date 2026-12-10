@@ -4,7 +4,8 @@ import Navbar from './Navbar';
 import Footer from './Footer';
 import { Helmet } from 'react-helmet-async';
 import { Turnstile } from '@marsidev/react-turnstile';
-import { quoteSubmissionError, uncertainQuoteDelivery } from './quoteResponse';
+import { readQuoteSubmission, uncertainQuoteDelivery } from './quoteResponse';
+import QuoteSuccess from './QuoteSuccess';
 
 const siteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY;
 const turnstileOptions = {
@@ -58,7 +59,7 @@ function Contact() {
 
   const [formData, setFormData] = useState(emptyForm);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [submitStatus, setSubmitStatus] = useState(null);
+  const [quoteReference, setQuoteReference] = useState(null);
   const [submitError, setSubmitError] = useState(null);
   const [token, setToken] = useState(null);
   const [verificationError, setVerificationError] = useState(false);
@@ -67,6 +68,15 @@ function Contact() {
   const widget = useRef(null);
   const submitting = useRef(false);
   const attempted = useRef(false);
+  const formHeading = useRef(null);
+  const focusNewForm = useRef(false);
+
+  React.useEffect(() => {
+    if (!quoteReference && focusNewForm.current) {
+      focusNewForm.current = false;
+      formHeading.current?.focus();
+    }
+  }, [quoteReference]);
 
   const startNewRequest = () => {
     attempted.current = false;
@@ -99,7 +109,6 @@ function Contact() {
     submitting.current = true;
     attempted.current = true;
     setIsSubmitting(true);
-    setSubmitStatus(null);
     setSubmitError(null);
 
     let completed = false;
@@ -114,14 +123,14 @@ function Contact() {
         }),
         signal: AbortSignal.timeout(22000)
       });
-      const error = await quoteSubmissionError(response, requestId);
-      if (error) {
-        setSubmitError(error);
+      const result = await readQuoteSubmission(response, requestId);
+      if (result.error) {
+        setSubmitError(result.error);
       } else {
         completed = true;
-        startNewRequest();
+        setToken(null);
         setFormData(emptyForm);
-        setSubmitStatus('success');
+        setQuoteReference(result.quoteReference);
       }
     } catch {
       setSubmitError(uncertainQuoteDelivery(requestId));
@@ -130,6 +139,15 @@ function Contact() {
       submitting.current = false;
       setIsSubmitting(false);
     }
+  };
+
+  const handleNewQuote = () => {
+    focusNewForm.current = true;
+    startNewRequest();
+    setFormData(emptyForm);
+    setSubmitError(null);
+    setWidgetVersion(0);
+    setQuoteReference(null);
   };
 
   return (
@@ -376,13 +394,15 @@ function Contact() {
             </div>
             
             {/* Contact Form */}
-            <form
+            {quoteReference ? (
+              <QuoteSuccess quoteReference={quoteReference} onNewQuote={handleNewQuote} />
+            ) : <form
               onSubmit={handleSubmit}
               aria-busy={isSubmitting}
               aria-labelledby="quote-heading"
               className="lg:col-span-2 bg-black border border-gray-800 p-8 hover:border-red-500 transition-colors duration-300"
             >
-              <h3 id="quote-heading" className="text-2xl font-bold text-white mb-6">REQUEST A QUOTE</h3>
+              <h3 id="quote-heading" tabIndex={-1} ref={formHeading} className="text-2xl font-bold text-white mb-6">REQUEST A QUOTE</h3>
 
               <fieldset disabled={isSubmitting} className="min-w-0 space-y-8">
                 {/* Honeypot fields - hidden from users but visible to bots */}
@@ -663,19 +683,12 @@ function Contact() {
                 </div>
               </fieldset>
 
-              {/* Success/Error Messages */}
-              {submitStatus === 'success' && (
-                <div role="status" className="mt-6 p-4 bg-green-900 border border-green-600 text-green-100 rounded">
-                  Thank you! Your quote request has been submitted successfully. We'll contact you within 24-48 hours. Please check your spam folder for the confirmation email.
-                </div>
-              )}
-              
               {submitError && (
                 <div role="alert" className="mt-6 p-4 bg-red-900 border border-red-600 text-red-100 rounded">
                   {submitError}
                 </div>
               )}
-            </form>
+            </form>}
           </div>
         </div>
       </section>

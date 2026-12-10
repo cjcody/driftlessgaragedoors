@@ -3,6 +3,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { formatQuoteReference } from '../shared/quote-reference.js';
 
 const source = readFileSync(new URL('../docs/quote-form/Code.gs', import.meta.url), 'utf8');
 const admin = 'admin@example.test';
@@ -45,9 +46,9 @@ function setup(mode = 'production') {
     },
     MailApp: {
       getRemainingDailyQuota: () => controls.quota,
-      sendEmail: (recipient, subject, body) => {
+      sendEmail: (recipient, subject, body, options) => {
         assert.equal(locked, true);
-        mail.push({ recipient, subject, body });
+        mail.push({ recipient, subject, body, replyTo: options.replyTo, from: options.from });
         controls.quota--;
         controls.onSend(recipient);
       },
@@ -65,12 +66,13 @@ function setup(mode = 'production') {
   return { post, properties, mail, controls, prune: pruneQuoteDeliveryState, advance: ms => { now += ms; } };
 }
 
-test('authenticates before mail and routes both preview emails to the controlled inbox', () => {
+test('authenticates before mail and routes the business notification to the controlled inbox', () => {
   const app = setup('preview');
   assert.equal(app.post(undefined, { sharedSecret: 'invalid' }).code, 'unauthorized');
   assert.equal(app.mail.length, 0);
   assert.equal(app.post().ok, true);
-  assert.deepEqual(app.mail.map(({ recipient }) => recipient), [previewInbox, previewInbox]);
+  assert.deepEqual(app.mail.map(({ recipient }) => recipient), [previewInbox]);
+  assert.equal(app.mail[0].replyTo, customer);
 });
 
 for (const [key, value] of [
@@ -87,21 +89,40 @@ for (const [key, value] of [
   });
 }
 
+test('sends one business email with validated Reply-To and matching reference', () => {
+  const app = setup();
+  assert.equal(app.post(undefined, { emailAddress: 'one@example.test,two@example.test' }).code, 'invalid_request');
+  assert.equal(app.mail.length, 0);
+  const result = app.post();
+  assert.equal(result.ok, true);
+  assert.equal(result.quoteReference, formatQuoteReference(result.requestId));
+  assert.equal(app.mail.length, 1);
+  const [email] = app.mail;
+  assert.equal(email.recipient, admin);
+  assert.equal(email.replyTo, customer);
+  assert.equal(email.from, undefined);
+  assert.ok(email.subject.includes(result.quoteReference));
+  assert.ok(email.body.includes(result.quoteReference));
+  assert.ok(email.body.includes('emailAddress: ' + customer));
+  assert.equal(app.post(result.requestId).quoteReference, result.quoteReference);
+  assert.equal(app.mail.length, 1);
+});
+
 test('different tabs with matching fields share a quote for 10 minutes and can re-quote later', () => {
   const app = setup();
   const first = app.post();
   const second = app.post();
   assert.notEqual(first.requestId, second.requestId);
-  assert.equal(second.quoteReference, first.requestId);
-  assert.deepEqual(app.mail.map(({ recipient }) => recipient), [admin, customer]);
-  assert.ok(app.mail.every(({ body }) => body.includes(first.requestId)));
+  assert.equal(second.quoteReference, first.quoteReference);
+  assert.deepEqual(app.mail.map(({ recipient }) => recipient), [admin]);
+  assert.ok(app.mail.every(({ body }) => body.includes(first.quoteReference)));
   app.advance(10 * 60 * 1000);
   app.prune();
-  assert.equal(app.post(second.requestId).quoteReference, first.requestId);
-  assert.equal(app.mail.length, 2);
+  assert.equal(app.post(second.requestId).quoteReference, first.quoteReference);
+  assert.equal(app.mail.length, 1);
   const later = app.post();
-  assert.equal(later.requestId, later.quoteReference);
-  assert.equal(app.mail.length, 4);
+  assert.equal(formatQuoteReference(later.requestId), later.quoteReference);
+  assert.equal(app.mail.length, 2);
 });
 
 test('deduplicates a concurrent request after it can acquire the script lock', () => {
@@ -113,33 +134,33 @@ test('deduplicates a concurrent request after it can acquire the script lock', (
   };
   const original = app.post();
   assert.equal(simultaneous.code, 'busy');
-  assert.equal(app.post(otherTab).quoteReference, original.requestId);
-  assert.equal(app.mail.length, 2);
+  assert.equal(app.post(otherTab).quoteReference, original.quoteReference);
+  assert.equal(app.mail.length, 1);
 });
 
-test('a duplicate resumes only the pending customer email when quota returns', () => {
+test('retries the same business notification when quota returns', () => {
   const app = setup();
   const original = randomUUID();
-  app.controls.quota = 1;
+  app.controls.quota = 0;
   assert.equal(app.post(original).code, 'mail_unavailable');
-  assert.deepEqual(app.mail.map(({ recipient }) => recipient), [admin]);
+  assert.equal(app.mail.length, 0);
   app.controls.quota = 1;
-  assert.equal(app.post().quoteReference, original);
-  assert.equal(app.post(original).ok, true);
-  assert.deepEqual(app.mail.map(({ recipient }) => recipient), [admin, customer]);
+  assert.equal(app.post(original).quoteReference, formatQuoteReference(original));
+  assert.equal(app.post().quoteReference, formatQuoteReference(original));
+  assert.deepEqual(app.mail.map(({ recipient }) => recipient), [admin]);
 });
 
 test('a duplicate returns the original reference when a prior send outcome is uncertain', () => {
   const app = setup();
   const original = randomUUID();
   app.controls.onSend = recipient => {
-    if (recipient === customer) throw new Error('Uncertain send outcome');
+    if (recipient === admin) throw new Error('Uncertain send outcome');
   };
   assert.equal(app.post(original).code, 'delivery_unknown');
   const duplicate = app.post();
   assert.equal(duplicate.code, 'delivery_unknown');
-  assert.equal(duplicate.quoteReference, original);
-  assert.equal(app.mail.length, 2);
+  assert.equal(duplicate.quoteReference, formatQuoteReference(original));
+  assert.equal(app.mail.length, 1);
   assert.equal(app.post(duplicate.requestId, { fullName: 'Changed' }).code, 'invalid_request');
 });
 
@@ -151,10 +172,23 @@ test('custom duplicate windows and scheduled pruning keep the ledger bounded', (
   app.prune();
   assert.equal([...app.properties.keys()].filter(key => key.startsWith('quote-duplicate:')).length, 0);
   app.post();
-  assert.equal(app.mail.length, 4);
+  assert.equal(app.mail.length, 2);
   const records = [...app.properties.entries()].filter(([key]) => key.startsWith('quote'));
   assert.ok(records.every(([, value]) => !value.includes(customer) && !value.includes('Sample')));
   app.advance(8 * 24 * 60 * 60000);
   app.prune();
   assert.equal([...app.properties.keys()].filter(key => key.startsWith('quote')).length, 0);
+});
+
+test('a previously accepted business notification never resumes the old customer email stage', () => {
+  for (const stage of ['admin_sent', 'customer_sending']) {
+    const app = setup();
+    const original = app.post();
+    const key = 'quote:' + original.requestId;
+    app.properties.set(key, JSON.stringify({ ...JSON.parse(app.properties.get(key)), stage }));
+    const retry = app.post(original.requestId);
+    assert.equal(retry.ok, true);
+    assert.equal(retry.quoteReference, original.quoteReference);
+    assert.equal(app.mail.length, 1);
+  }
 });

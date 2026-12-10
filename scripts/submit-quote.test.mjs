@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { quoteSubmissionError } from '../src/components/quoteResponse.js';
+import { readQuoteSubmission } from '../src/components/quoteResponse.js';
+import { formatQuoteReference } from '../shared/quote-reference.js';
 import handler, { config } from '../netlify/functions/submit-quote.mjs';
 
 const deployment = 'https://script.google.com/macros/s/sample-secured-deployment/exec';
@@ -36,7 +37,7 @@ function setup(t, responses = {}, env = {}) {
       else delete process.env[key];
     }
   });
-  const success = { ok: true, requestId: quote.requestId };
+  const success = { ok: true, requestId: quote.requestId, quoteReference: formatQuoteReference(quote.requestId) };
   return t.mock.method(globalThis, 'fetch', async (url, options) => {
     switch (String(url)) {
       case verify:
@@ -77,7 +78,7 @@ async function submit({ input = quote, method = 'POST', type = 'application/json
 
 test('validates Cloudflare and forwards only approved normalized fields to Apps Script', async t => {
   const fetch = setup(t);
-  assert.deepEqual(await submit({ input: { ...quote, extra: 'ignore' } }), { status: 200, ok: true });
+  assert.deepEqual(await submit({ input: { ...quote, extra: 'ignore' } }), { status: 200, ok: true, quoteReference: formatQuoteReference(quote.requestId) });
   assert.equal(fetch.mock.callCount(), 3);
 });
 
@@ -154,7 +155,7 @@ for (const [label, script, status] of [
 test('returns a timeout response on a mail timeout', async t => {
   const fetch = setup(t);
   fetch.mock.mockImplementationOnce(async () => { throw new DOMException('timeout', 'TimeoutError'); }, 1);
-  assert.deepEqual(await submit(), { status: 504, ok: false, code: 'delivery_unknown', quoteReference: quote.requestId });
+  assert.deepEqual(await submit(), { status: 504, ok: false, code: 'delivery_unknown', quoteReference: formatQuoteReference(quote.requestId) });
 });
 
 test('uses the destination approved for the trusted preview context', async t => {
@@ -182,7 +183,7 @@ for (const [label, context, env] of [
 }
 
 test('returns the original quote reference for a duplicate with uncertain delivery', async t => {
-  const quoteReference = '12345678-1234-4abc-8abc-123456789013';
+  const quoteReference = formatQuoteReference('12345678-1234-4abc-8abc-123456789013');
   setup(t, { script: Response.json({ ok: false, code: 'delivery_unknown', requestId: quote.requestId, quoteReference }) });
   assert.deepEqual(await submit(), { status: 502, ok: false, code: 'delivery_unknown', quoteReference });
 });
@@ -193,7 +194,7 @@ test('uses the request ID if the delivery reference is unsafe', async t => {
       ok: false, code: 'delivery_unknown', requestId: quote.requestId, quoteReference: 'unexpected text',
     }),
   });
-  assert.equal((await submit()).quoteReference, quote.requestId);
+  assert.equal((await submit()).quoteReference, formatQuoteReference(quote.requestId));
 });
 
 test('sets the native rate limit on the function and handles platform HTML responses', async () => {
@@ -201,14 +202,32 @@ test('sets the native rate limit on the function and handles platform HTML respo
     rateLimit: { windowLimit: 10, windowSize: 60, aggregateBy: ['ip', 'domain'] },
   });
   const response = new Response('<h1>Too many requests</h1>', { status: 429 });
-  assert.match(await quoteSubmissionError(response, quote.requestId), /wait at least a minute/);
+  assert.match((await readQuoteSubmission(response, quote.requestId)).error, /wait at least a minute/);
   assert.equal(response.bodyUsed, false);
 });
 
 test('shows a safe quote reference for uncertain delivery and a distinct message for retryable mail failures', async () => {
   const response = Response.json({ code: 'delivery_unknown', quoteReference: 'unexpected text' }, { status: 502 });
-  const message = await quoteSubmissionError(response, quote.requestId);
-  assert.ok(message.includes(quote.requestId));
+  const { error: message } = await readQuoteSubmission(response, quote.requestId);
+  assert.ok(message.includes(formatQuoteReference(quote.requestId)));
   assert.doesNotMatch(message, /unexpected text|try again/);
-  assert.match(await quoteSubmissionError(Response.json({ code: 'busy' }, { status: 503 }), quote.requestId), /try again/);
+  assert.match((await readQuoteSubmission(Response.json({ code: 'busy' }, { status: 503 }), quote.requestId)).error, /try again/);
+});
+
+test('passes through the original reference on a confirmed duplicate', async t => {
+  const quoteReference = formatQuoteReference('12345678-1234-4abc-8abc-123456789013');
+  setup(t, { script: Response.json({ ok: true, requestId: quote.requestId, quoteReference }) });
+  assert.deepEqual(await submit(), { status: 200, ok: true, quoteReference });
+  assert.deepEqual(await readQuoteSubmission(Response.json({ ok: true, quoteReference }), quote.requestId), { quoteReference });
+});
+
+test('a missing or malformed success reference cannot show confirmation', async t => {
+  const script = Response.json({ ok: true, requestId: quote.requestId });
+  setup(t, { script });
+  assert.equal((await submit()).status, 502);
+  for (const quoteReference of [undefined, 'unexpected']) {
+    const result = await readQuoteSubmission(Response.json({ ok: true, quoteReference }), quote.requestId);
+    assert.match(result.error, /could not confirm delivery/i);
+    assert.equal(result.quoteReference, undefined);
+  }
 });

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { formatQuoteReference, isQuoteReference, QUOTE_REQUEST_ID } from '../../shared/quote-reference.js';
 
 export const config = {
   rateLimit: { windowLimit: 10, windowSize: 60, aggregateBy: ['ip', 'domain'] },
@@ -10,7 +11,6 @@ const MAX_REQUEST_BYTES = 16 * 1024;
 const ACTION = 'quote_request';
 const SITEVERIFY = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 const TEST_SECRET = /^[123]x0{31}AA$/;
-const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const EMAIL = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 const FIELD_LIMITS = {
   fullName: 120, phoneNumber: 40, emailAddress: 254, serviceAddress: 300,
@@ -26,7 +26,7 @@ const OPTIONS = {
 };
 
 function reply(status, code, headers, quoteReference) {
-  return Response.json(status === 200 ? { ok: true } : { ok: false, code, ...(quoteReference && { quoteReference }) }, {
+  return Response.json(status === 200 ? { ok: true, quoteReference } : { ok: false, code, ...(quoteReference && { quoteReference }) }, {
     status,
     headers: { 'Cache-Control': 'no-store', ...headers },
   });
@@ -153,7 +153,7 @@ export default async function handler(request, context) {
   if (input.website !== '' || input.company !== '') return reply(400, 'invalid_form');
 
   const fields = validateFields(input);
-  if (!fields || typeof input.requestId !== 'string' || !UUID.test(input.requestId)) {
+  if (!fields || typeof input.requestId !== 'string' || !QUOTE_REQUEST_ID.test(input.requestId.toLowerCase())) {
     return reply(400, 'invalid_form');
   }
   const requestId = input.requestId.toLowerCase();
@@ -195,20 +195,21 @@ export default async function handler(request, context) {
   try {
     const result = await sendToScript(config, fields, requestId);
     if (result?.requestId === requestId) {
-      if (result.ok === true) return reply(200);
+      if (result.ok === true && isQuoteReference(result.quoteReference)) {
+        return reply(200, undefined, undefined, result.quoteReference);
+      }
       if (result.ok === false) {
         if (result.code === 'invalid_request') return reply(400, 'invalid_form');
         if (result.code === 'busy' || result.code === 'mail_unavailable') return reply(503, result.code);
         if (result.code === 'config_unavailable') return reply(503, 'unavailable');
-        if (result.code === 'delivery_unknown' && typeof result.quoteReference === 'string' &&
-            UUID.test(result.quoteReference)) {
-          return reply(502, 'delivery_unknown', undefined, result.quoteReference.toLowerCase());
+        if (result.code === 'delivery_unknown' && isQuoteReference(result.quoteReference)) {
+          return reply(502, 'delivery_unknown', undefined, result.quoteReference);
         }
       }
     }
     if (result?.ok === false && result.code === 'unauthorized') return reply(503, 'unavailable');
-    return reply(502, 'delivery_unknown', undefined, requestId);
+    return reply(502, 'delivery_unknown', undefined, formatQuoteReference(requestId));
   } catch (error) {
-    return reply(error.name === 'TimeoutError' ? 504 : 502, 'delivery_unknown', undefined, requestId);
+    return reply(error.name === 'TimeoutError' ? 504 : 502, 'delivery_unknown', undefined, formatQuoteReference(requestId));
   }
 }

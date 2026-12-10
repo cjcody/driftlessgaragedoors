@@ -25,9 +25,9 @@ function doPost(e) {
   }
 
   const requestId = data.requestId.toLowerCase();
-  let quoteReference = requestId;
+  let originalId = requestId;
   const error = code => quoteJson_({
-    ok: false, requestId, code, ...(code === 'delivery_unknown' && { quoteReference })
+    ok: false, requestId, code, ...(code === 'delivery_unknown' && { quoteReference: formatQuoteReference_(originalId) })
   });
 
   const mode = properties.getProperty('QUOTE_EXECUTION_MODE');
@@ -35,8 +35,7 @@ function doPost(e) {
     return error('config_unavailable');
   }
   const admin = properties.getProperty(mode === 'preview' ? 'PREVIEW_RECIPIENT' : 'ADMIN_EMAIL');
-  const customer = mode === 'preview' ? admin : data.emailAddress;
-  if (!isQuoteEmail_(admin) || !isQuoteEmail_(customer)) return error('config_unavailable');
+  if (!isQuoteEmail_(admin)) return error('config_unavailable');
 
   const minutes = Number(properties.getProperty('QUOTE_DUPLICATE_WINDOW_MINUTES') ?? '10');
   if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) return error('config_unavailable');
@@ -54,18 +53,18 @@ function doPost(e) {
     const now = Date.now();
     let state = readQuoteRecord_(properties, requestKey);
     if (state?.originalId) {
-      quoteReference = state.originalId;
-      state = readQuoteRecord_(properties, QUOTE_PREFIX + quoteReference);
+      originalId = state.originalId;
+      state = readQuoteRecord_(properties, QUOTE_PREFIX + originalId);
       if (!state) return error('delivery_unknown');
     }
     if (!state) {
       const duplicate = readQuoteRecord_(properties, duplicateKey);
       if (duplicate && duplicate.expiresAt > now) {
-        quoteReference = duplicate.originalId;
-        state = readQuoteRecord_(properties, QUOTE_PREFIX + quoteReference);
+        originalId = duplicate.originalId;
+        state = readQuoteRecord_(properties, QUOTE_PREFIX + originalId);
         if (!state) return error('delivery_unknown');
         if (state.digest !== digest) return error('invalid_request');
-        properties.setProperty(requestKey, JSON.stringify({ originalId: quoteReference, created: now }));
+        properties.setProperty(requestKey, JSON.stringify({ originalId, created: now }));
       } else {
         if (MailApp.getRemainingDailyQuota() < 1) return error('mail_unavailable');
         state = { digest, created: now, stage: 'pending' };
@@ -76,10 +75,9 @@ function doPost(e) {
       }
     }
 
-    const key = QUOTE_PREFIX + quoteReference;
+    const key = QUOTE_PREFIX + originalId;
     if (state.digest !== digest) return error('invalid_request');
-    if (state.stage === 'admin_sending' || state.stage === 'customer_sending') return error('delivery_unknown');
-
+    const quoteReference = formatQuoteReference_(originalId);
     if (state.stage === 'pending') {
       if (MailApp.getRemainingDailyQuota() < 1) return error('mail_unavailable');
       const body = [
@@ -87,30 +85,30 @@ function doPost(e) {
         '',
         ...QUOTE_FIELDS.map((field, i) => field + ': ' + values[i])
       ].join('\n');
-      state.stage = 'admin_sending';
+      state.stage = 'sending';
       properties.setProperty(key, JSON.stringify(state));
-      MailApp.sendEmail(admin, 'New Driftless Garage Doors quote request', body);
-      state.stage = 'admin_sent';
-      properties.setProperty(key, JSON.stringify(state));
-    }
-
-    if (state.stage === 'admin_sent') {
-      if (MailApp.getRemainingDailyQuota() < 1) return error('mail_unavailable');
-      state.stage = 'customer_sending';
-      properties.setProperty(key, JSON.stringify(state));
-      MailApp.sendEmail(customer, 'We received your Driftless Garage Doors quote request',
-        'Thanks for requesting a quote. We will be in touch within 24–48 hours.\n\nQuote reference: ' + quoteReference);
+      MailApp.sendEmail(admin, '[' + quoteReference + '] New Driftless Garage Doors quote request', body, {
+        replyTo: data.emailAddress
+      });
       state.stage = 'complete';
       properties.setProperty(key, JSON.stringify(state));
     }
 
-    return state.stage === 'complete' ? quoteJson_({ ok: true, requestId, quoteReference }) : error('delivery_unknown');
+    // Earlier reference versions recorded the accepted admin send before attempting customer mail.
+    if (['complete', 'admin_sent', 'customer_sending'].includes(state.stage)) {
+      return quoteJson_({ ok: true, requestId, quoteReference });
+    }
+    return error('delivery_unknown');
   } catch {
     // A send may have completed before an exception or an interrupted checkpoint.
     return error('delivery_unknown');
   } finally {
     if (lock.hasLock()) lock.releaseLock();
   }
+}
+
+function formatQuoteReference_(requestId) {
+  return 'DGD-' + requestId.toUpperCase();
 }
 
 function readQuoteRecord_(properties, key) {
