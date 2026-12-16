@@ -1,6 +1,10 @@
 [build]
   publish = "dist"
   command = "npm run build"
+
+# react-router-dom@7 requires Node >=20
+[build.environment]
+  NODE_VERSION = "22"
  
 [[redirects]]
   from = "/*"

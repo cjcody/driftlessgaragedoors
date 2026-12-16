@@ -22,9 +22,8 @@ const BackgroundPreloader = () => {
       // Wait for initial page to be fully rendered
       await new Promise(resolve => setTimeout(resolve, 1000));
       
-      // Define all routes that can be preloaded
+      // Preload lazy routes only (Home is already statically imported)
       const allRoutes = [
-        { path: '/', component: () => import('./components/Home') },
         { path: '/contact', component: () => import('./components/Contact') },
         { path: '/services', component: () => import('./components/Services') },
         { path: '/showcase', component: () => import('./components/Showcase') },
@@ -148,7 +147,7 @@ function AppContent() {
 function App() {
   return (
     <HelmetProvider>
-      <Router future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+      <Router>
         <AppContent />
       </Router>
     </HelmetProvider>
