@@ -96,6 +96,9 @@ temp/
 # Vite
 .vite/
 
+# Netlify CLI local state
+.netlify/
+
 # TypeScript
 *.tsbuildinfo
 
