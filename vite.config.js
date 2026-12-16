@@ -16,12 +16,12 @@ export default defineConfig({
     // Enable code splitting for better caching
     rollupOptions: {
       output: {
-        manualChunks: {
-          // Separate vendor chunks for better caching
-          vendor: ['react', 'react-dom'],
-          router: ['react-router-dom'],
-          carousel: ['react-responsive-carousel'],
-          helmet: ['react-helmet-async']
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (id.includes('react-router')) return 'router'
+          if (id.includes('react-responsive-carousel')) return 'carousel'
+          if (id.includes('react-helmet-async')) return 'helmet'
+          if (id.includes('react-dom') || id.includes('/react/')) return 'vendor'
         }
       }
     },
